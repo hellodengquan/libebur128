@@ -1078,24 +1078,33 @@ static double ebur128_channel_weight(int channel) {
   return 1.0;
 }
 
+static double ebur128_channel_energy_over_frames(const ebur128_state* st,
+                                                 size_t start_frame,
+                                                 size_t frames,
+                                                 unsigned int channel) {
+  const size_t channels = st->channels;
+  const double* channel_data =
+      st->d->audio_data + start_frame * channels + channel;
+  double channel_sum = 0.0;
+  size_t i;
+
+  for (i = 0; i < frames; ++i) {
+    double value = channel_data[i * channels];
+    channel_sum += value * value;
+  }
+
+  return channel_sum * ebur128_channel_weight(st->d->channel_map[channel]);
+}
+
 static double ebur128_energy_over_frames(const ebur128_state* st,
                                          size_t start_frame,
                                          size_t frames) {
-  const size_t channels = st->channels;
-  const double* data = st->d->audio_data + start_frame * channels;
   double sum = 0.0;
-  size_t c;
-  size_t i;
+  unsigned int c;
 
-  for (c = 0; c < channels; ++c) {
+  for (c = 0; c < st->channels; ++c) {
     if (st->d->channel_map[c] != EBUR128_UNUSED) {
-      const double* channel_data = data + c;
-      double channel_sum = 0.0;
-      for (i = 0; i < frames; ++i) {
-        double value = channel_data[i * channels];
-        channel_sum += value * value;
-      }
-      sum += channel_sum * ebur128_channel_weight(st->d->channel_map[c]);
+      sum += ebur128_channel_energy_over_frames(st, start_frame, frames, c);
     }
   }
 
@@ -1141,22 +1150,66 @@ static double ebur128_energy_for_interval(ebur128_state* st,
   return sum;
 }
 
-static int ebur128_calc_gating_block(ebur128_state* st,
-                                     size_t frames,
-                                     double* optional_output) {
+/* Returns the index of the oldest frame that is still part of the last
+ * `frames` frames, taking the ring buffer wrap-around into account. */
+static size_t ebur128_window_start_frame(const ebur128_state* st,
+                                         size_t frames) {
   const size_t audio_data_frames = st->d->audio_data_frames;
-  size_t end_frame;
-  size_t start_frame;
-  double sum;
+  const size_t end_frame = st->d->audio_data_frame_index;
 
   assert(frames <= audio_data_frames);
 
-  end_frame = st->d->audio_data_frame_index;
   if (frames > end_frame) {
-    start_frame = audio_data_frames - (frames - end_frame);
-  } else {
-    start_frame = end_frame - frames;
+    return audio_data_frames - (frames - end_frame);
   }
+  return end_frame - frames;
+}
+
+static void ebur128_channel_energy_for_interval_chunk(ebur128_state* st,
+                                                      void* context,
+                                                      size_t position,
+                                                      size_t chunk_number,
+                                                      size_t position_in_chunk,
+                                                      size_t take) {
+  double* sums = (double*) context;
+  unsigned int c;
+
+  (void) chunk_number;
+  (void) position_in_chunk;
+
+  for (c = 0; c < st->channels; ++c) {
+    if (st->d->channel_map[c] != EBUR128_UNUSED) {
+      sums[c] += ebur128_channel_energy_over_frames(st, position, take, c);
+    }
+  }
+}
+
+/* Writes the per-channel energy contributions of the last `frames` frames that
+ * end at the current frame index to `out`. `out` must have one element per
+ * channel. */
+static void ebur128_channel_energies_for_interval(ebur128_state* st,
+                                                  size_t start_frame,
+                                                  size_t frames,
+                                                  double* out) {
+  unsigned int c;
+
+  for (c = 0; c < st->channels; ++c) {
+    out[c] = 0.0;
+  }
+
+  ebur128_for_each_energy_chunk(st, out, start_frame, frames,
+                                ebur128_channel_energy_for_interval_chunk);
+}
+
+static int ebur128_calc_gating_block(ebur128_state* st,
+                                     size_t frames,
+                                     double* optional_output) {
+  size_t start_frame;
+  double sum;
+
+  assert(frames <= st->d->audio_data_frames);
+
+  start_frame = ebur128_window_start_frame(st, frames);
 
   sum = ebur128_energy_for_interval(st, start_frame, frames);
   sum /= (double) frames;
@@ -1666,6 +1719,52 @@ int ebur128_loudness_window(ebur128_state* st,
   }
 
   *out = ebur128_energy_to_loudness(energy);
+  return EBUR128_SUCCESS;
+}
+
+int ebur128_channel_energies(ebur128_state* st,
+                             unsigned long window,
+                             double* out) {
+  size_t interval_frames;
+  size_t start_frame;
+  unsigned int c;
+
+  if (window > st->d->window) {
+    return EBUR128_ERROR_INVALID_MODE;
+  }
+
+  /*
+   * At this point, the operations (`mul_div_1000` and the cast to `size_t`)
+   * cannot overflow.
+   */
+  {
+    unsigned long tmp;
+    int error = mul_div_1000(&tmp, st->samplerate, window);
+    (void) error;
+    assert(error == EBUR128_SUCCESS);
+    interval_frames = (size_t) tmp;
+  }
+
+  /*
+   * A zero-length window is impossible because ebur128_init() and
+   * ebur128_set_max_window() enforce a minimum window. Keep the check as a
+   * defensive guard against dividing by zero below.
+   */
+  /* LCOV_EXCL_START */
+  if (interval_frames == 0) {
+    return EBUR128_SUCCESS;
+  }
+  /* LCOV_EXCL_STOP */
+
+  assert(interval_frames <= st->d->audio_data_frames);
+
+  start_frame = ebur128_window_start_frame(st, interval_frames);
+  ebur128_channel_energies_for_interval(st, start_frame, interval_frames, out);
+
+  for (c = 0; c < st->channels; ++c) {
+    out[c] /= (double) interval_frames;
+  }
+
   return EBUR128_SUCCESS;
 }
 

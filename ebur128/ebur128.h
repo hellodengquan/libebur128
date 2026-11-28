@@ -288,6 +288,37 @@ int ebur128_loudness_window(ebur128_state* st,
                             unsigned long window,
                             double* out);
 
+/** \brief Get the per-channel energy contributions of a measurement window.
+ *
+ *  Writes one energy value per input channel to `out`, in the same order in
+ *  which the channels were passed to ebur128_add_frames_*(). Each value is the
+ *  mean of the squared K-weighted samples of that channel over the window,
+ *  multiplied by the channel weight derived from the channel map. This is the
+ *  same filter and the same channel roles that ebur128_loudness_window() uses
+ *  for the programme measurement, so summing the returned values gives the
+ *  pre-gating energy that ebur128_loudness_window() measures for the same
+ *  window. Channels mapped to EBUR128_UNUSED contribute 0.0.
+ *
+ *  The returned energy can be converted to LUFS with
+ *  `10 * log10(energy) - 0.691`. Energies must be summed in the linear domain;
+ *  summing loudness values in LUFS is not equivalent.
+ *
+ *  Reading the per-channel energies does not advance the audio time and does
+ *  not alter subsequent loudness readings.
+ *
+ *  `out` must point to an array of at least st->channels doubles.
+ *
+ *  @param st library state.
+ *  @param window window in ms to analyse.
+ *  @param out per-channel energy contributions, one per input channel.
+ *  @return
+ *    - EBUR128_SUCCESS on success.
+ *    - EBUR128_ERROR_INVALID_MODE if window larger than current window in st.
+ */
+int ebur128_channel_energies(ebur128_state* st,
+                             unsigned long window,
+                             double* out);
+
 /** \brief Get loudness range (LRA) of programme in LU.
  *
  *  Calculates loudness range according to EBU 3342.

@@ -17,6 +17,7 @@ EXPORTS
 	ebur128_loudness_momentary
 	ebur128_loudness_shortterm
 	ebur128_loudness_window
+	ebur128_channel_energies
 	ebur128_loudness_range
 	ebur128_loudness_range_multiple
 	ebur128_sample_peak

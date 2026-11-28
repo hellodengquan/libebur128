@@ -218,6 +218,283 @@ static bool test_surround_channels() {
   return true;
 }
 
+// Converts a linear energy value to LUFS, matching the library's definition.
+static double energy_to_lufs(double energy) {
+  return 10.0 * std::log10(energy) - 0.691;
+}
+
+// Builds an interleaved signal where every channel gets its own gain applied to
+// the same 1 kHz sine wave.
+static std::vector<double>
+make_multichannel_sine(std::size_t frames,
+                       std::size_t samplerate,
+                       const std::vector<double>& gains,
+                       const std::vector<int>& channels) {
+  std::vector<double> input(frames * channels.size());
+  for (std::size_t i = 0; i < frames; ++i) {
+    const double base = std::sin(2.0 * std::numbers::pi * 1000.0 *
+                                 static_cast<double>(i) /
+                                 static_cast<double>(samplerate));
+    for (std::size_t c = 0; c < channels.size(); ++c) {
+      input[i * channels.size() + c] = gains[c] * base;
+    }
+  }
+  return input;
+}
+
+// Per-channel energies follow the same K-weighting and channel weighting as the
+// programme measurement: summed over one window they must reproduce the
+// pre-gating energy behind `loudness_window`, and the values must be returned
+// in the order the channels were fed in.
+static bool test_channel_energies_sum() {
+  constexpr std::size_t samplerate = 48000;
+  constexpr std::size_t frames = 4800;
+
+  // Default map for 6 channels: L, R, C, UNUSED, Ls, Rs.
+  const std::vector<double> gains = {0.5, 0.25, 0.125, 0.9, 0.0625, 0.03125};
+  const std::vector<int> channels = {EBUR128_LEFT,
+                                     EBUR128_RIGHT,
+                                     EBUR128_CENTER,
+                                     EBUR128_UNUSED,
+                                     EBUR128_LEFT_SURROUND,
+                                     EBUR128_RIGHT_SURROUND};
+
+  const unsigned int channel_count =
+      static_cast<unsigned int>(channels.size());
+  ebur128::state s(ebur128::channel{channel_count},
+                   ebur128::samplerate{samplerate}, ebur128::mode::m);
+  for (unsigned int c = 0; c < channel_count; ++c) {
+    s.set_channel(ebur128::channel{c},
+                  static_cast<::channel>(channels[c]));
+  }
+
+  const std::vector<double> input =
+      make_multichannel_sine(frames, samplerate, gains, channels);
+  s.add_frames(
+      ebur128::audio_data_view(input, ebur128::channel{channel_count}));
+
+  const std::vector<double> energies =
+      s.channel_energies(std::chrono::milliseconds{400});
+  assert(energies.size() == channels.size());
+
+  // The excluded channel contributes nothing.
+  assert(energies[3] == 0.0);
+
+  // Every contributing channel carries the same filtered waveform scaled by
+  // its input gain, so the ratios between contributions are the squared gain
+  // ratios (the surround channels additionally carry the 1.41 weight).
+  const double front_ratio = (gains[1] * gains[1]) / (gains[0] * gains[0]);
+  assert(std::fabs(energies[1] / energies[0] - front_ratio) <= 1e-9);
+  assert(std::fabs(energies[2] / energies[0] -
+                   (gains[2] * gains[2]) / (gains[0] * gains[0])) <= 1e-9);
+  assert(std::fabs(energies[4] / energies[0] -
+                   1.41 * (gains[4] * gains[4]) / (gains[0] * gains[0])) <=
+         1e-9);
+
+  double total = 0.0;
+  for (double energy : energies) {
+    total += energy;
+  }
+  const double loudness = s.loudness_window(std::chrono::milliseconds{400});
+  assert(loudness != -HUGE_VAL);
+  assert(std::fabs(energy_to_lufs(total) - loudness) <= 1e-9);
+
+  return true;
+}
+
+// The channel roles define the weighting: a surround channel must count 1.41x
+// and a dual-mono channel 2x the energy of a plain front channel.
+static bool test_channel_energies_weights() {
+  constexpr std::size_t samplerate = 48000;
+  constexpr std::size_t frames = 4800;
+
+  const std::vector<double> gains = {0.25, 0.25};
+  const std::vector<int> channels = {EBUR128_LEFT, EBUR128_RIGHT};
+
+  {
+    ebur128::state s(ebur128::channel{2}, ebur128::samplerate{samplerate},
+                     ebur128::mode::m);
+    s.set_channel(ebur128::channel{0}, EBUR128_LEFT);
+    s.set_channel(ebur128::channel{1}, EBUR128_LEFT_SURROUND);
+    const std::vector<double> input =
+        make_multichannel_sine(frames, samplerate, gains, channels);
+    s.add_frames(ebur128::audio_data_view(input, ebur128::channel{2}));
+
+    const std::vector<double> energies =
+        s.channel_energies(std::chrono::milliseconds{400});
+    assert(std::fabs(energies[1] / energies[0] - 1.41) <= 1e-9);
+  }
+
+  {
+    ebur128::state s(ebur128::channel{1}, ebur128::samplerate{samplerate},
+                     ebur128::mode::m);
+    s.set_channel(ebur128::channel{0}, EBUR128_DUAL_MONO);
+
+    const std::vector<double> input =
+        make_multichannel_sine(frames, samplerate, {0.25}, {EBUR128_DUAL_MONO});
+    s.add_frames(ebur128::audio_data_view(input, ebur128::channel{1}));
+
+    ebur128::state reference(ebur128::channel{1},
+                             ebur128::samplerate{samplerate},
+                             ebur128::mode::m);
+    reference.add_frames(
+        ebur128::audio_data_view(input, ebur128::channel{1}));
+
+    const std::vector<double> energies =
+        s.channel_energies(std::chrono::milliseconds{400});
+    const std::vector<double> reference_energies =
+        reference.channel_energies(std::chrono::milliseconds{400});
+    assert(std::fabs(energies[0] / reference_energies[0] - 2.0) <= 1e-9);
+  }
+
+  return true;
+}
+
+// Reading the per-channel energies must not advance audio time nor perturb the
+// running integrated loudness, even across ring-buffer wrap-around and after
+// changing the channel roles.
+static bool test_channel_energies_read_only() {
+  constexpr std::size_t samplerate = 48000;
+  constexpr std::size_t frames = 48000; // one second, many ring wraps at 400ms
+  constexpr std::size_t block = 480;
+
+  ebur128::state s(ebur128::channel{2}, ebur128::samplerate{samplerate},
+                   ebur128::mode::i);
+  ebur128::state reference(ebur128::channel{2}, ebur128::samplerate{samplerate},
+                           ebur128::mode::i);
+
+  const std::vector<double> input =
+      make_multichannel_sine(frames, samplerate, {0.5, 0.25},
+                             {EBUR128_LEFT, EBUR128_RIGHT});
+
+  for (std::size_t first = 0; first < frames; first += block) {
+    const std::size_t count = std::min(block, frames - first);
+    const auto view = ebur128::audio_data_view<double>(
+        std::span<const double>(input).subspan(first * 2, count * 2),
+        ebur128::channel{2});
+    s.add_frames(view);
+    reference.add_frames(view);
+
+    // Query repeatedly: this must be a pure read.
+    for (int i = 0; i < 3; ++i) {
+      const std::vector<double> energies =
+          s.channel_energies(std::chrono::milliseconds{400});
+      assert(std::fabs(energies[0] / energies[1] - 4.0) <= 1e-9);
+      assert(std::fabs(energy_to_lufs(energies[0] + energies[1]) -
+                       s.loudness_window(std::chrono::milliseconds{400})) <=
+             1e-9);
+    }
+  }
+
+  assert(std::fabs(s.loudness_global() - reference.loudness_global()) <= 1e-12);
+
+  // Changing the channel roles changes the weighting of subsequent readings,
+  // and the readings agree with the programme measurement for the same window.
+  s.set_channel(ebur128::channel{1}, EBUR128_LEFT_SURROUND);
+  const std::vector<double> reweighted =
+      s.channel_energies(std::chrono::milliseconds{400});
+  assert(std::fabs(reweighted[1] / reweighted[0] - 0.25 * 1.41) <= 1e-9);
+  assert(std::fabs(energy_to_lufs(reweighted[0] + reweighted[1]) -
+                   s.loudness_window(std::chrono::milliseconds{400})) <= 1e-9);
+  assert(std::fabs(s.loudness_global() - reference.loudness_global()) <= 1e-12);
+
+  // A request for a window larger than the configured maximum is rejected
+  // without touching the state.
+  try {
+    (void) s.channel_energies(std::chrono::milliseconds{401});
+    assert(false);
+  } catch (const ebur128::invalid_mode_error&) {
+  }
+  assert(std::fabs(s.loudness_global() - reference.loudness_global()) <= 1e-12);
+
+  return true;
+}
+
+// The window may be raised up to the configured maximum; the readings then
+// cover the whole buffer, including the part that wrapped around.
+static bool test_channel_energies_large_window() {
+  constexpr std::size_t samplerate = 48000;
+  constexpr std::size_t frames = 12000;
+  constexpr std::size_t block = 1000;
+
+  ebur128::state s(ebur128::channel{2}, ebur128::samplerate{samplerate},
+                   ebur128::mode::m);
+  s.set_max_window(std::chrono::milliseconds{1000});
+
+  const std::vector<double> input =
+      make_multichannel_sine(frames, samplerate, {0.5, 0.25},
+                             {EBUR128_LEFT, EBUR128_RIGHT});
+
+  for (std::size_t first = 0; first < frames; first += block) {
+    const std::size_t count = std::min(block, frames - first);
+    s.add_frames(ebur128::audio_data_view<double>(
+        std::span<const double>(input).subspan(first * 2, count * 2),
+        ebur128::channel{2}));
+  }
+
+  const std::vector<double> energies =
+      s.channel_energies(std::chrono::milliseconds{1000});
+  assert(std::fabs(energies[0] / energies[1] - 4.0) <= 1e-9);
+  assert(std::fabs(energy_to_lufs(energies[0] + energies[1]) -
+                   s.loudness_window(std::chrono::milliseconds{1000})) <=
+         1e-9);
+
+  return true;
+}
+
+// After the channel layout changes, the new per-channel readings must agree
+// with the programme measurement of the same window, including the ring buffer
+// wrap-around and the filtering state that spans past blocks.
+static bool test_channel_energies_layout_change() {
+  constexpr std::size_t samplerate = 48000;
+  constexpr std::size_t frames = 24000; // half a second
+  constexpr std::size_t block = 1200;
+
+  ebur128::state s(ebur128::channel{2}, ebur128::samplerate{samplerate},
+                   ebur128::mode::m);
+  s.set_max_window(std::chrono::milliseconds{1000});
+
+  const std::vector<double> input =
+      make_multichannel_sine(frames, samplerate, {0.5, 0.125},
+                             {EBUR128_LEFT, EBUR128_RIGHT});
+
+  for (std::size_t first = 0; first < frames; first += block) {
+    const std::size_t count = std::min(block, frames - first);
+    s.add_frames(ebur128::audio_data_view<double>(
+        std::span<const double>(input).subspan(first * 2, count * 2),
+        ebur128::channel{2}));
+  }
+
+  // Sanity: filters keep history across blocks, so the last 400 ms of the
+  // steady sine settle to a constant per-channel energy.
+  const std::vector<double> before =
+      s.channel_energies(std::chrono::milliseconds{400});
+  assert(std::fabs(before[0] / before[1] - 16.0) <= 1e-9);
+  assert(std::fabs(energy_to_lufs(before[0] + before[1]) -
+                   s.loudness_window(std::chrono::milliseconds{400})) <= 1e-9);
+
+  // Turn the second channel into a surround channel, which weights its
+  // contribution by 1.41; the cached 100 ms block energies must be recomputed
+  // to match.
+  s.set_channel(ebur128::channel{1}, EBUR128_LEFT_SURROUND);
+  const std::vector<double> after =
+      s.channel_energies(std::chrono::milliseconds{400});
+  assert(std::fabs(after[0] / after[1] - 16.0 / 1.41) <= 1e-9);
+  assert(std::fabs(energy_to_lufs(after[0] + after[1]) -
+                   s.loudness_window(std::chrono::milliseconds{400})) <= 1e-9);
+
+  // Exclude the second channel entirely: its contribution drops to zero and
+  // the sum matches the programme measurement again.
+  s.set_channel(ebur128::channel{1}, EBUR128_UNUSED);
+  const std::vector<double> excluded =
+      s.channel_energies(std::chrono::milliseconds{400});
+  assert(excluded[1] == 0.0);
+  assert(std::fabs(energy_to_lufs(excluded[0] + excluded[1]) -
+                   s.loudness_window(std::chrono::milliseconds{400})) <= 1e-9);
+
+  return true;
+}
+
 static bool test_loudness_window() {
   {
     ebur128::state s(ebur128::channel{1}, ebur128::samplerate{48000},
@@ -1468,6 +1745,11 @@ int main(int argc, char** argv) {
   EBUR128_TEST_REGISTER(suite, test_dual_mono);
   EBUR128_TEST_REGISTER(suite, test_surround_channels);
   EBUR128_TEST_REGISTER(suite, test_loudness_window);
+  EBUR128_TEST_REGISTER(suite, test_channel_energies_sum);
+  EBUR128_TEST_REGISTER(suite, test_channel_energies_weights);
+  EBUR128_TEST_REGISTER(suite, test_channel_energies_read_only);
+  EBUR128_TEST_REGISTER(suite, test_channel_energies_layout_change);
+  EBUR128_TEST_REGISTER(suite, test_channel_energies_large_window);
   EBUR128_TEST_REGISTER(suite, test_loudness_window_overflow);
   EBUR128_TEST_REGISTER(suite, test_set_max_window);
   EBUR128_TEST_REGISTER(suite, test_set_max_window_large_allocation);

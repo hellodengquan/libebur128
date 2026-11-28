@@ -142,6 +142,18 @@ public:
     return out;
   }
 
+  std::vector<double> channel_energies(
+      std::chrono::milliseconds window) const {
+    std::vector<double> out(state_->channels, 0.0);
+    state::handle_error(
+        [&] {
+          return ebur128_channel_energies(
+              state_, static_cast<unsigned long>(window.count()), out.data());
+        },
+        "ebur128_channel_energies");
+    return out;
+  }
+
   double loudness_global() const {
     double out;
     state::handle_error([&] { return ebur128_loudness_global(state_, &out); },
