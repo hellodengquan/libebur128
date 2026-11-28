@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <numbers>
@@ -882,6 +883,192 @@ template <ebur128::sample_type T, bool histogram> bool test_lra_4() {
   return ::run_lra_case<T, histogram>(4, 15.0);
 }
 
+// Broadcast programmes are measured chapter by chapter and delivered as one
+// integrated loudness reading for the whole programme. The expected value is
+// derived purely from the individual chapter readings using the EBU R 128
+// gating definition, so the tests below check that every chapter contributes
+// with both its duration (number of gating blocks) and its level.
+
+struct programme_chapter {
+  std::chrono::milliseconds duration;
+  double dbfs;
+  unsigned long samplerate = 48000;
+};
+
+constexpr unsigned int programme_channels = 2;
+
+// A chapter is a constant 1 kHz tone at `dbfs`, so all of its gating blocks
+// carry (nearly) the same energy and its integrated reading represents the
+// mean block energy of the chapter.
+std::vector<double> chapter_samples(const programme_chapter& chapter) {
+  const auto frames = static_cast<std::size_t>(
+      static_cast<std::uint64_t>(chapter.duration.count()) *
+      chapter.samplerate / 1000);
+  std::vector<double> samples(frames * programme_channels);
+  const double amplitude = std::pow(10.0, chapter.dbfs / 20.0);
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    const double sample =
+        amplitude *
+        std::sin(2.0 * std::numbers::pi * 1000.0 * static_cast<double>(frame) /
+                 static_cast<double>(chapter.samplerate));
+    for (unsigned int channel = 0; channel < programme_channels; ++channel) {
+      samples[frame * programme_channels + channel] = sample;
+    }
+  }
+  return samples;
+}
+
+// R 128 gating blocks are 400 ms long with 75 % overlap, i.e. one block per
+// 100 ms of programme after the initial 400 ms.
+std::size_t gating_blocks(const programme_chapter& chapter) {
+  const auto frames = static_cast<std::size_t>(
+      static_cast<std::uint64_t>(chapter.duration.count()) *
+      chapter.samplerate / 1000);
+  const auto frames_in_100ms = (chapter.samplerate + 5) / 10;
+  const auto chunks = frames / frames_in_100ms;
+  return chunks > 3 ? chunks - 3 : 0;
+}
+
+double energy_from_loudness(double loudness) {
+  return std::pow(10.0, (loudness + 0.691) / 10.0);
+}
+
+double loudness_from_energy(double energy) {
+  return 10.0 * std::log10(energy) - 0.691;
+}
+
+struct programme_reading {
+  double loudness;
+  std::size_t gating_blocks;
+};
+
+std::vector<ebur128::state>
+measure_chapters(const std::vector<programme_chapter>& chapters,
+                 bool histogram) {
+  std::vector<ebur128::state> states;
+  states.reserve(chapters.size());
+  for (const auto& chapter : chapters) {
+    states.emplace_back(ebur128::channel{programme_channels},
+                        ebur128::samplerate{chapter.samplerate},
+                        histogram ? ebur128::mode::i | ebur128::mode::histogram
+                                  : ebur128::mode::i);
+    const auto samples = chapter_samples(chapter);
+    states.back().add_frames(ebur128::audio_data_view(
+        samples, ebur128::channel{programme_channels}));
+  }
+  return states;
+}
+
+std::vector<programme_reading>
+chapter_readings(const std::vector<ebur128::state>& states,
+                 const std::vector<programme_chapter>& chapters) {
+  std::vector<programme_reading> readings;
+  readings.reserve(chapters.size());
+  for (std::size_t i = 0; i < chapters.size(); ++i) {
+    readings.push_back(
+        {states[i].loudness_global(), gating_blocks(chapters[i])});
+  }
+  return readings;
+}
+
+// Integrated loudness across separately measured chapters: the relative gate
+// (-10 LU) is derived from the gating blocks of all chapters combined, and the
+// remaining blocks are averaged with a weight equal to their block count.
+double gated_mean_loudness(std::span<const programme_reading> readings) {
+  double total_energy = 0.0;
+  std::size_t total_blocks = 0;
+  for (const auto& reading : readings) {
+    if (!std::isfinite(reading.loudness) || reading.gating_blocks == 0)
+      continue;
+    total_energy += energy_from_loudness(reading.loudness) *
+                    static_cast<double>(reading.gating_blocks);
+    total_blocks += reading.gating_blocks;
+  }
+  if (total_blocks == 0)
+    return -HUGE_VAL;
+
+  const double relative_gate = total_energy /
+                               static_cast<double>(total_blocks) *
+                               std::pow(10.0, -10.0 / 10.0);
+
+  double gated_energy = 0.0;
+  std::size_t gated_blocks = 0;
+  for (const auto& reading : readings) {
+    if (!std::isfinite(reading.loudness) || reading.gating_blocks == 0)
+      continue;
+    const double energy = energy_from_loudness(reading.loudness);
+    if (energy < relative_gate)
+      continue;
+    gated_energy += energy * static_cast<double>(reading.gating_blocks);
+    gated_blocks += reading.gating_blocks;
+  }
+  if (gated_blocks == 0)
+    return -HUGE_VAL;
+  return loudness_from_energy(gated_energy / static_cast<double>(gated_blocks));
+}
+
+// Same weighting as above, but without the relative gate. Used to prove that
+// the gate actually removed chapters from the merged reading.
+double ungated_mean_loudness(std::span<const programme_reading> readings) {
+  double total_energy = 0.0;
+  std::size_t total_blocks = 0;
+  for (const auto& reading : readings) {
+    if (!std::isfinite(reading.loudness) || reading.gating_blocks == 0)
+      continue;
+    total_energy += energy_from_loudness(reading.loudness) *
+                    static_cast<double>(reading.gating_blocks);
+    total_blocks += reading.gating_blocks;
+  }
+  if (total_blocks == 0)
+    return -HUGE_VAL;
+  return loudness_from_energy(total_energy / static_cast<double>(total_blocks));
+}
+
+// Reconstructing a reading from its loudness only loses floating point
+// precision, so plain merges must match the reference almost exactly.
+constexpr double programme_merge_tolerance = 1e-6;
+// Histogram readings are quantised to 0.1 dB bins, so they may deviate by at
+// most half a bin from the exact value.
+constexpr double histogram_bin_width = 0.1;
+constexpr double histogram_tolerance = histogram_bin_width / 2.0 + 1e-9;
+
+bool check_reading(const char* what,
+                   double actual,
+                   double expected,
+                   double tolerance) {
+  if (expected == -HUGE_VAL) {
+    if (actual == -HUGE_VAL)
+      return true;
+    std::fprintf(stderr, "%s: expected -inf, got %.6f\n", what, actual);
+    return false;
+  }
+  if (std::fabs(actual - expected) <= tolerance)
+    return true;
+  std::fprintf(stderr, "%s: expected %.6f, got %.6f (tolerance %g)\n", what,
+               expected, actual, tolerance);
+  return false;
+}
+
+bool check_programme_merge(std::string_view name,
+                           const std::vector<programme_chapter>& chapters) {
+  bool ok = true;
+  for (const bool histogram : {false, true}) {
+    const auto states = measure_chapters(chapters, histogram);
+    const auto readings = chapter_readings(states, chapters);
+    const double expected = gated_mean_loudness(readings);
+    const double actual = ebur128::state::loudness_global_multiple(states);
+    const char* mode_name = histogram ? "histogram" : "plain";
+    const char* format = "%.*s (%s): expected %.6f, got %.6f\n";
+    if (!check_reading("programme", actual, expected,
+                       programme_merge_tolerance)) {
+      std::fprintf(stderr, format, static_cast<int>(name.size()), name.data(),
+                   mode_name, expected, actual);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 } // namespace
 
 static bool test_version() {
@@ -994,6 +1181,246 @@ static bool test_global_loudness_multiple() {
     }
   }
 
+  return true;
+}
+
+static bool test_programme_merge_chapter_levels() {
+  using namespace std::chrono_literals;
+
+  // The quiet chapter lies below the relative gate and must not pull the
+  // programme down; the loud chapter alone determines the reading.
+  assert(::check_programme_merge("loud then gated quiet",
+                                 {{20s, -23.0}, {20s, -45.0}}));
+  assert(::check_programme_merge("gated quiet then loud",
+                                 {{20s, -45.0}, {20s, -23.0}}));
+  // Both chapters are within 10 LU of the combined mean, so both survive the
+  // gate. The third chapter is far enough below the mean to be gated out.
+  assert(::check_programme_merge("two gated-in chapters",
+                                 {{20s, -23.0}, {20s, -30.0}}));
+  assert(::check_programme_merge("three chapters, one gated out",
+                                 {{20s, -23.0}, {20s, -30.0}, {20s, -40.0}}));
+  // A chapter below the absolute -70 LUFS floor has no gating blocks at all.
+  assert(
+      ::check_programme_merge("absolute floor", {{20s, -23.0}, {20s, -75.0}}));
+  return true;
+}
+
+static bool test_programme_merge_chapter_durations() {
+  using namespace std::chrono_literals;
+
+  // These pairs have identical levels but swapped durations, so the merged
+  // reading must follow the block-count weighting and differ from each other.
+  const std::vector<::programme_chapter> long_first = {{10s, -20.0},
+                                                       {30s, -26.0}};
+  const std::vector<::programme_chapter> long_last = {{30s, -20.0},
+                                                      {10s, -26.0}};
+
+  assert(::check_programme_merge("short loud chapter", long_first));
+  assert(::check_programme_merge("long loud chapter", long_last));
+
+  const auto first_states = ::measure_chapters(long_first, false);
+  const auto second_states = ::measure_chapters(long_last, false);
+  const double first = ebur128::state::loudness_global_multiple(first_states);
+  const double second = ebur128::state::loudness_global_multiple(second_states);
+
+  // Swapping the durations must change the reading by several LU: a reading
+  // that simply averaged the two chapter readings would be identical.
+  assert(first < second - 2.0);
+
+  // Equal levels of different durations stay at that level: duration must not
+  // bias the merged reading.
+  assert(::check_programme_merge("equal level, 10 s and 30 s",
+                                 {{10s, -23.0}, {30s, -23.0}}));
+  assert(::check_programme_merge("equal level, 5 s and 20 s",
+                                 {{5s, -23.0}, {20s, -23.0}}));
+  return true;
+}
+
+static bool test_programme_merge_matches_single_state() {
+  using namespace std::chrono_literals;
+
+  // A merged measurement of chapters that all survive the gate must agree
+  // with feeding the same audio into one state, up to block-boundary effects
+  // at the chapter joins.
+  for (const auto& chapters : std::vector<std::vector<::programme_chapter>>{
+           {{20s, -20.0}, {20s, -30.0}},
+           {{10s, -23.0}, {10s, -33.0}},
+           {{30s, -20.0}, {10s, -26.0}},
+       }) {
+    const auto states = ::measure_chapters(chapters, false);
+    const double merged = ebur128::state::loudness_global_multiple(states);
+
+    std::vector<double> samples;
+    for (const auto& chapter : chapters) {
+      const auto chapter_data = ::chapter_samples(chapter);
+      samples.insert(samples.end(), chapter_data.begin(), chapter_data.end());
+    }
+    ebur128::state single(ebur128::channel{::programme_channels},
+                          ebur128::samplerate{48000}, ebur128::mode::i);
+    single.add_frames(ebur128::audio_data_view(
+        samples, ebur128::channel{::programme_channels}));
+
+    // The concatenation produces slightly different block boundaries in this
+    // implementation, but the readings must stay close.
+    assert(std::fabs(merged - single.loudness_global()) <= 0.05);
+  }
+  return true;
+}
+
+static bool test_programme_merge_chapter_order() {
+  using namespace std::chrono_literals;
+
+  // A programme's integrated loudness must not depend on the order in which
+  // its chapters are handed to the meter. Historically the relative threshold
+  // was derived from only one state, which made the result order-dependent.
+  const std::vector<::programme_chapter> forward = {
+      {10s, -20.0}, {30s, -26.0}, {20s, -32.0}};
+  const std::vector<::programme_chapter> backward = {
+      {20s, -32.0}, {30s, -26.0}, {10s, -20.0}};
+
+  for (const bool histogram : {false, true}) {
+    const auto forward_states = ::measure_chapters(forward, histogram);
+    const auto backward_states = ::measure_chapters(backward, histogram);
+    const double merged_forward =
+        ebur128::state::loudness_global_multiple(forward_states);
+    const double merged_backward =
+        ebur128::state::loudness_global_multiple(backward_states);
+
+    assert(std::fabs(merged_forward - merged_backward) <=
+           (histogram ? histogram_tolerance : programme_merge_tolerance));
+  }
+
+  // Chapters recorded at different sample rates can still be merged.
+  assert(::check_programme_merge("mixed sample rates",
+                                 {{5s, -20.0, 44100}, {15s, -26.0, 48000}}));
+  return true;
+}
+
+static bool test_programme_merge_short_chapter() {
+  using namespace std::chrono_literals;
+
+  // A chapter shorter than a 400 ms gating block has no integrated reading,
+  // so it cannot influence the merged reading even though it is louder than
+  // everything else in the programme.
+  const auto states_short =
+      ::measure_chapters({{20s, -23.0}, {399ms, -10.0}}, false);
+  const auto readings_short =
+      ::chapter_readings(states_short, {{20s, -23.0}, {399ms, -10.0}});
+  assert(!std::isfinite(readings_short[1].loudness));
+  assert(readings_short[1].gating_blocks == 0);
+  const double merged_short =
+      ebur128::state::loudness_global_multiple(states_short);
+  assert(std::fabs(merged_short - readings_short[0].loudness) <=
+         programme_merge_tolerance);
+
+  // Once the chapter reaches 400 ms it contributes one gating block and does
+  // change the merged reading.
+  const std::vector<::programme_chapter> with_block = {{20s, -23.0},
+                                                       {400ms, -10.0}};
+  assert(::check_programme_merge("chapter with one gating block", with_block));
+  const auto states_block = ::measure_chapters(with_block, false);
+  const double merged_block =
+      ebur128::state::loudness_global_multiple(states_block);
+  assert(merged_block > merged_short + 0.3);
+  return true;
+}
+
+static bool test_programme_merge_relative_gate() {
+  using namespace std::chrono_literals;
+
+  // Two loud chapters plus one chapter far below the combined mean. The quiet
+  // chapter falls below the relative gate, so adding it must not change the
+  // reading of the first two chapters.
+  const auto two = ::measure_chapters({{20s, -23.0}, {20s, -32.0}}, false);
+  const auto three =
+      ::measure_chapters({{20s, -23.0}, {20s, -32.0}, {20s, -45.0}}, false);
+  const double merged_two = ebur128::state::loudness_global_multiple(two);
+  const double merged_three = ebur128::state::loudness_global_multiple(three);
+  assert(std::fabs(merged_two - merged_three) <= programme_merge_tolerance);
+
+  // The ungated weighted mean would have been noticeably lower, proving that
+  // the gate (not a weighting artefact) produced the result.
+  const auto readings_three =
+      ::chapter_readings(three, {{20s, -23.0}, {20s, -32.0}, {20s, -45.0}});
+  assert(std::fabs(::ungated_mean_loudness(readings_three) - merged_three) >
+         1.0);
+
+  // The merged reading uses the gate of the combined programme, not the gate
+  // of an individual chapter: here the loud chapter on its own is already
+  // above the combined gate, so the quieter chapter is gated out completely
+  // and the merged reading equals the loud chapter's reading.
+  const auto mixed_levels =
+      ::measure_chapters({{20s, -13.0}, {20s, -33.0}}, false);
+  const double mixed = ebur128::state::loudness_global_multiple(mixed_levels);
+  const auto mixed_readings =
+      ::chapter_readings(mixed_levels, {{20s, -13.0}, {20s, -33.0}});
+  assert(std::fabs(::ungated_mean_loudness(mixed_readings) - mixed) > 1.0);
+  assert(std::fabs(mixed_readings[0].loudness - mixed) <=
+         programme_merge_tolerance);
+  return true;
+}
+
+static bool test_programme_merge_histogram_accuracy() {
+  using namespace std::chrono_literals;
+
+  // The histogram meter bins gating blocks into 0.1 dB steps. Its merged
+  // reading must still land within half a bin of the exact reading, for the
+  // same mixture of levels and durations.
+  for (const auto& chapters : std::vector<std::vector<::programme_chapter>>{
+           {{10s, -20.0}, {30s, -26.0}},
+           {{20s, -23.0}, {20s, -32.0}},
+           {{20s, -23.0}, {20s, -45.0}},
+           {{5s, -20.0}, {15s, -26.0}},
+           {{20000ms, -20.0}, {20000ms, -23.0}, {20000ms, -29.0}},
+       }) {
+    const auto exact_states = ::measure_chapters(chapters, false);
+    const auto histogram_states = ::measure_chapters(chapters, true);
+    const double exact = ebur128::state::loudness_global_multiple(exact_states);
+    const double histogram =
+        ebur128::state::loudness_global_multiple(histogram_states);
+
+    assert(std::fabs(histogram - exact) <= histogram_tolerance);
+  }
+  return true;
+}
+
+static bool test_programme_merge_histogram_matches_reference() {
+  using namespace std::chrono_literals;
+
+  // A histogram merge is the gated mean of the histogram chapter readings
+  // weighted by their block counts, i.e. binning may move a chapter reading
+  // by up to half a bin but must not otherwise change the arithmetic.
+  for (const auto& chapters : std::vector<std::vector<::programme_chapter>>{
+           {{20s, -23.0}, {20s, -32.0}, {20s, -45.0}},
+           {{10s, -20.0}, {30s, -26.0}},
+           {{400ms, -10.0}, {20s, -23.0}},
+       }) {
+    const auto states = ::measure_chapters(chapters, true);
+    const auto readings = ::chapter_readings(states, chapters);
+    const double expected = ::gated_mean_loudness(readings);
+    const double actual = ebur128::state::loudness_global_multiple(states);
+    assert(std::fabs(actual - expected) <= histogram_tolerance);
+  }
+  return true;
+}
+
+static bool test_programme_merge_all_chapters_gated() {
+  using namespace std::chrono_literals;
+
+  // Every chapter below the absolute floor leaves no gating blocks at all.
+  const auto silent_states =
+      ::measure_chapters({{20s, -75.0}, {20s, -80.0}}, false);
+  assert(ebur128::state::loudness_global_multiple(silent_states) == -HUGE_VAL);
+
+  const auto silent_histogram_states =
+      ::measure_chapters({{20s, -75.0}, {20s, -80.0}}, true);
+  assert(ebur128::state::loudness_global_multiple(silent_histogram_states) ==
+         -HUGE_VAL);
+
+  // Chapters shorter than one gating block are equally absent.
+  const auto short_states =
+      ::measure_chapters({{300ms, -10.0}, {200ms, -20.0}}, false);
+  assert(ebur128::state::loudness_global_multiple(short_states) == -HUGE_VAL);
   return true;
 }
 
@@ -1478,6 +1905,16 @@ int main(int argc, char** argv) {
   EBUR128_TEST_REGISTER(suite, test_global_loudness);
   EBUR128_TEST_REGISTER(suite, test_global_loudness_quiet);
   EBUR128_TEST_REGISTER(suite, test_global_loudness_multiple);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_chapter_levels);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_chapter_durations);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_matches_single_state);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_chapter_order);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_short_chapter);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_relative_gate);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_histogram_accuracy);
+  EBUR128_TEST_REGISTER(suite,
+                        test_programme_merge_histogram_matches_reference);
+  EBUR128_TEST_REGISTER(suite, test_programme_merge_all_chapters_gated);
   EBUR128_TEST_REGISTER(suite, test_loudness_range_quiet);
   EBUR128_TEST_REGISTER(suite, test_loudness_range_multiple);
   EBUR128_TEST_REGISTER(suite, test_loudness_range_partial_frames);
